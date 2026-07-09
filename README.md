@@ -155,15 +155,27 @@ drop straight into a spreadsheet or plot.
   non-5V-tolerant GPIO. Keep the sensor on the 3.3V side.
 * **MicroPython `str` has no `.ljust()`/`.rjust()`.** Use manual padding (see `pad16()` in
   `logger.py`).
-* **No battery-backed RTC.** Thonny sets the clock when it connects, so timestamps are
-  correct while running from Thonny. A standalone Pico resets the clock on power loss:
-  the intervals between samples stay correct, but absolute time does not. Add a DS3231 RTC
-  module for reliable standalone timestamps.
+* **No battery-backed RTC.** Thonny sets the clock when it connects, but a standalone Pico
+  resets the clock on power loss (firmware default `2021-01-01`). The logger handles this at
+  startup by deciding where the timeline comes from:
+  * **Started with a laptop/Thonny connected** — the RTC is set, so the year looks sane
+    (`>= RTC_MIN_VALID_YEAR`, default 2024). It starts from the real clock and writes a fresh
+    anchor row, ignoring whatever old time sits in `log.csv`.
+  * **Started standalone** (USB power, RTC still on the default) — no trustworthy clock, so
+    it continues the timeline from the last CSV row + `LOG_INTERVAL_S`.
+
+  So the intended flow works: connect via Thonny at the target location to set the clock and
+  drop an anchor, then swap to a USB power bank. The reboot on power-swap comes up standalone
+  and continues the CSV timeline from that anchor. The trade-off: standalone timestamps
+  assume continuous logging at the interval, so a gap (crash, sensor stall, power off)
+  compresses absolute time rather than skipping ahead. A DS3231 RTC would give true
+  wall-clock time if that matters.
 
 ## Roadmap
 
 * [ ] Acquire a TMP117 (or SHT45) breakout and swap `dht20_read()`.
-* [ ] Optional: DS3231 RTC for reliable standalone timestamps.
+* [ ] Optional: DS3231 RTC for true wall-clock timestamps (CSV-derived time already covers
+  standalone use, see gotchas).
 * [ ] Optional: level shifter plus 5V for a brighter LCD.
 * [ ] Optional: plot and analyse `log.csv` into a day temperature profile.
 

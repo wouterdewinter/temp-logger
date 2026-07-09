@@ -10,6 +10,7 @@ LOG_INTERVAL_S = 60          # hoe vaak wegschrijven naar flash (seconden)
 DISPLAY_INTERVAL_S = 2       # hoe vaak het scherm verversen (seconden)
 LOG_FILE = "log.csv"         # bestandsnaam op de Pico-flash
 LCD_ADDR = 0x27              # 0x3f als jouw scan dat gaf
+RTC_MIN_VALID_YEAR = 2024    # RTC-jaar >= dit -> klok is gezet (laptop/Thonny)
 # ============================================================
 
 DHT20 = 0x38
@@ -46,9 +47,48 @@ def dht20_read():
 
 
 # ---------- helpers ----------
-def timestamp():
-    y, mo, d, hh, mm, ss, _, _ = time.localtime()
+def format_ts(epoch):
+    # epoch (seconden) -> "YYYY-MM-DD HH:MM:SS"
+    y, mo, d, hh, mm, ss, _, _ = time.localtime(epoch)
     return "{:04d}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}".format(y, mo, d, hh, mm, ss)
+
+
+def parse_ts(s):
+    # "YYYY-MM-DD HH:MM:SS" -> epoch (seconden). Geen generator-unpacking:
+    # oude MicroPython-builds ondersteunen dat niet, dus index expliciet.
+    date_part, time_part = s.split(" ")
+    ymd = date_part.split("-")
+    hms = time_part.split(":")
+    return time.mktime((int(ymd[0]), int(ymd[1]), int(ymd[2]),
+                        int(hms[0]), int(hms[1]), int(hms[2]), 0, 0))
+
+
+def rtc_is_set():
+    # Zonder batterij staat de RTC na een koude boot op de firmware-default
+    # (2021-01-01). Thonny/laptop zet 'm op de echte tijd bij verbinden. Een
+    # sane jaartal is dus de proxy voor "gestart met laptopverbinding".
+    return time.localtime()[0] >= RTC_MIN_VALID_YEAR
+
+
+def read_last_epoch():
+    # Laatste geldige datetime uit de CSV, of None als er geen bruikbare data-rij
+    # is. Geen betrouwbare klok: hierop bouwen we de tijdlijn na een reboot verder.
+    # We parsen elke rij en houden de laatste die lukt, zodat een corrupte/halve
+    # slotregel (stroom weg tijdens write) terugvalt op de vorige goede rij.
+    last_ok = None
+    try:
+        with open(LOG_FILE) as f:
+            for line in f:                     # regel-voor-regel: past in RAM
+                line = line.strip()
+                if not line or line.startswith("datetime"):
+                    continue
+                try:
+                    last_ok = parse_ts(line.split(",")[0])
+                except Exception as e:
+                    print("CSV rij overgeslagen:", repr(line), e)
+    except OSError:
+        return None
+    return last_ok
 
 
 def ensure_header():
@@ -68,16 +108,45 @@ def log_row(ts, t, rh):
 dht20_init()
 ensure_header()
 
+# Tijdlijn bepalen.
+# - Gestart met laptop/Thonny: de RTC is dan gezet, dus pak de echte tijd.
+# - Standalone (USB-voeding, RTC op firmware-default): geen betrouwbare klok,
+#   dus zet de tijdlijn voort vanaf de laatste CSV-rij + 1 interval. Zo overleeft
+#   de tijd een reboot bij het overstappen van computer- naar USB-voeding.
+last_epoch = read_last_epoch()
+rtc_ok = rtc_is_set()                           # bepaalt ook hoe we de klok tonen
+if rtc_ok:
+    # Laptop/Thonny: klok is gezet -> negeer de (mogelijk oude) CSV-tijd.
+    next_epoch = time.mktime(time.localtime())
+    log_now = True                             # meteen een vers ankerpunt wegschrijven
+    boot_mode = "RTC (laptop)"
+    print("RTC gezet: start vanaf laptoptijd ({}).".format(format_ts(next_epoch)))
+elif last_epoch is not None:
+    # Standalone met bestaande CSV: tijdlijn voortzetten vanaf laatste rij.
+    next_epoch = last_epoch + LOG_INTERVAL_S
+    log_now = False                            # eerst een vol interval wachten
+    boot_mode = "CSV vervolg"
+    print("RTC niet gezet: voortgezet vanaf CSV {} -> {}.".format(
+        format_ts(last_epoch), format_ts(next_epoch)))
+else:
+    # Standalone zonder CSV en zonder gezette klok: niets beters dan de RTC.
+    next_epoch = time.mktime(time.localtime())
+    log_now = True
+    boot_mode = "RTC seed(!)"                   # geen CSV gevonden om op te bouwen
+    print("RTC niet gezet en geen CSV: geseed vanaf RTC ({}).".format(format_ts(next_epoch)))
+
+# Bootstatus tonen: op USB-voeding is er geen shell, dus dit is de enige
+# manier om te zien of hij de CSV oppakte of op epoch startte.
 lcd.clear()
-lcd.putstr("Logger gestart")
+lcd.putstr(pad16(boot_mode))
 lcd.move_to(0, 1)
-lcd.putstr("elke {}s -> flash".format(LOG_INTERVAL_S))
-time.sleep(2)
+lcd.putstr(pad16(format_ts(next_epoch)[5:]))   # MM-DD HH:MM:SS (past op 16)
+time.sleep(3)
 lcd.clear()
 
 count = 0
 last_log = time.ticks_ms()
-first = True
+shown_epoch = next_epoch                        # tijd om op het scherm te tonen
 print("Logging naar /{}  (interval {}s). Ctrl+C om te stoppen.".format(LOG_FILE, LOG_INTERVAL_S))
 
 while True:
@@ -90,20 +159,27 @@ while True:
         time.sleep(DISPLAY_INTERVAL_S)
         continue
 
-    now = time.localtime()
-    line1 = "{:02d}:{:02d}:{:02d}  #{:>4d}".format(now[3], now[4], now[5], count)
+    # Laptop/RTC: live klok (tikt elke refresh mee). Standalone: de synthetische
+    # tijdlijn uit de CSV, die alleen bij een log-write verspringt.
+    if rtc_ok:
+        _, _, _, shh, smm, sss, _, _ = time.localtime()
+    else:
+        _, _, _, shh, smm, sss, _, _ = time.localtime(shown_epoch)
+    line1 = "{:02d}:{:02d}:{:02d}  #{:>4d}".format(shh, smm, sss, count)
     line2 = "{:.1f}{}C {:.1f}%RH".format(t, DEGREE, rh)
 
     lcd.move_to(0, 0); lcd.putstr(pad16(line1))
     lcd.move_to(0, 1); lcd.putstr(pad16(line2))
 
-    if first or time.ticks_diff(time.ticks_ms(), last_log) >= LOG_INTERVAL_S * 1000:
-        ts = timestamp()
+    if log_now or time.ticks_diff(time.ticks_ms(), last_log) >= LOG_INTERVAL_S * 1000:
+        ts = format_ts(next_epoch)
         try:
             log_row(ts, t, rh)
             count += 1
             last_log = time.ticks_ms()
-            first = False
+            shown_epoch = next_epoch           # scherm toont de zojuist gelogde tijd
+            next_epoch += LOG_INTERVAL_S       # tijdlijn een interval vooruit
+            log_now = False
             print("{}  {:.2f}C  {:.2f}%".format(ts, t, rh))
         except Exception as e:
             print("Write error:", e)
