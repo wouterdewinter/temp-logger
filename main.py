@@ -7,7 +7,7 @@ import os
 #  CONFIG  -- verander alleen deze regels
 # ============================================================
 LOG_INTERVAL_S = 60          # hoe vaak wegschrijven naar flash (seconden)
-DISPLAY_INTERVAL_S = 2       # hoe vaak het scherm verversen (seconden)
+SAMPLE_INTERVAL_S = 1        # meet-/refresh-tik: 1 monster per seconde = 1 px
 LOG_FILE = "log.csv"         # bestandsnaam op de Pico-flash
 RTC_MIN_VALID_YEAR = 2024    # RTC-jaar >= dit -> klok is gezet (laptop/Thonny)
 
@@ -20,6 +20,9 @@ TMP117_ADDR = 0x48           # standaard adres (ADD0 aan GND)
 TMP117_TEMP_REG = 0x00       # temperatuur-resultaatregister
 TMP117_LSB = 0.0078125       # °C per LSB (7.8125 m°C)
 OLED_LINE_H = 12             # px per tekstregel (8px glyph + 4px ruimte)
+SPARK_W = 128                # sparkline breed = schermbreedte = 128 s historie
+SPARK_H = 28                 # hoogte van de sparkline-band onderaan
+SPARK_Y0 = 128 - SPARK_H     # bovenrand van de band (y)
 
 
 i2c = I2C(0, sda=Pin(0), scl=Pin(1), freq=100000)
@@ -37,6 +40,31 @@ def oled_lines(*lines):
         oled.text(ln, 0, y, 1)
         y += OLED_LINE_H
     oled.update()
+
+
+def draw_sparkline(samples, y0, h):
+    # Tekent de reeks (oudste links, nieuwste rechts) in de band [y0, y0+h).
+    # Auto-schaal tussen min en max van het venster, zodat kleine verschillen
+    # toch zichtbaar zijn. Tekent alleen in de framebuf; caller doet update().
+    n = len(samples)
+    if n == 0:
+        return
+    lo = min(samples)
+    span = max(samples) - lo
+    x_off = SPARK_W - n                         # rechts uitlijnen
+    prev_y = None
+    for i in range(n):
+        if span > 0:
+            yy = y0 + (h - 1) - int((samples[i] - lo) / span * (h - 1))
+        else:
+            yy = y0 + (h - 1) // 2              # vlakke lijn -> midden
+        x = x_off + i
+        if prev_y is None:
+            oled.pixel(x, yy, 1)
+        else:                                   # verbind met vorige punt
+            ya = prev_y if prev_y < yy else yy
+            oled.vline(x, ya, abs(yy - prev_y) + 1, 1)
+        prev_y = yy
 
 
 # ---------- TMP117 ----------
@@ -153,6 +181,10 @@ oled.fill(0); oled.update()
 count = 0
 last_log = time.ticks_ms()
 shown_epoch = next_epoch                        # tijd om op het scherm te tonen
+samples = []                                    # laatste SPARK_W metingen (1/s)
+day_key = None                                  # (jaar, maand, dag) van huidige dag
+t_min = t_max = 0.0                             # dag-min/max (°C), gezet bij 1e meting
+t_min_epoch = t_max_epoch = 0                   # tijdstip van dag-min/max
 print("Logging naar /{}  (interval {}s). Ctrl+C om te stoppen.".format(LOG_FILE, LOG_INTERVAL_S))
 
 while True:
@@ -161,20 +193,39 @@ while True:
     except Exception as e:
         oled_lines("Sensor error", str(e))
         print("Sensor error:", e)
-        time.sleep(DISPLAY_INTERVAL_S)
+        time.sleep(SAMPLE_INTERVAL_S)
         continue
 
-    # Laptop/RTC: live klok (tikt elke refresh mee). Standalone: de synthetische
-    # tijdlijn uit de CSV, die alleen bij een log-write verspringt.
-    if rtc_ok:
-        _, _, _, shh, smm, sss, _, _ = time.localtime()
+    samples.append(t)                          # 1 monster per seconde
+    if len(samples) > SPARK_W:                  # ringbuffer: oudste eruit
+        samples.pop(0)
+
+    # Tijdstip van deze meting: live klok (RTC) of de synthetische CSV-tijdlijn
+    # (die alleen bij een log-write verspringt, dus minuut-resolutie standalone).
+    now_epoch = time.mktime(time.localtime()) if rtc_ok else shown_epoch
+    _, _, _, shh, smm, sss, _, _ = time.localtime(now_epoch)
+
+    # Dag-min/max in RAM bijhouden; reset zodra de datum wisselt (of bij 1e meting).
+    today = time.localtime(now_epoch)[0:3]
+    if today != day_key:
+        day_key = today
+        t_min = t_max = t
+        t_min_epoch = t_max_epoch = now_epoch
     else:
-        _, _, _, shh, smm, sss, _, _ = time.localtime(shown_epoch)
-    oled_lines(
-        "{:02d}:{:02d}:{:02d}  #{:d}".format(shh, smm, sss, count),
-        "",
-        "{:.2f} C".format(t),
-    )
+        if t < t_min:
+            t_min = t; t_min_epoch = now_epoch
+        if t > t_max:
+            t_max = t; t_max_epoch = now_epoch
+    # Tekst bovenaan, dag-min/max met tijd, sparkline (laatste 128 s) onderaan.
+    lmin = time.localtime(t_min_epoch)
+    lmax = time.localtime(t_max_epoch)
+    oled.fill(0)
+    oled.text("{:02d}:{:02d}:{:02d} #{:d}".format(shh, smm, sss, count), 0, 0, 1)
+    oled.text("{:.2f} C".format(t), 0, 16, 1)
+    oled.text("L {:6.2f} {:02d}:{:02d}".format(t_min, lmin[3], lmin[4]), 0, 36, 1)
+    oled.text("H {:6.2f} {:02d}:{:02d}".format(t_max, lmax[3], lmax[4]), 0, 48, 1)
+    draw_sparkline(samples, SPARK_Y0, SPARK_H)
+    oled.update()
 
     if log_now or time.ticks_diff(time.ticks_ms(), last_log) >= LOG_INTERVAL_S * 1000:
         ts = format_ts(next_epoch)
@@ -189,4 +240,4 @@ while True:
         except Exception as e:
             print("Write error:", e)
 
-    time.sleep(DISPLAY_INTERVAL_S)
+    time.sleep(SAMPLE_INTERVAL_S)
