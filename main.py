@@ -1,5 +1,6 @@
 from machine import I2C, Pin, RTC
 from sh1107g import SH1107G
+import neopixel
 import time
 import os
 
@@ -15,6 +16,15 @@ RTC_MIN_VALID_YEAR = 2024    # RTC-jaar >= dit -> klok is gezet (laptop/Thonny)
 # Geen adresconflict: OLED 0x3C, TMP117 0x48.
 #   sensor SDA -> GP0   SCL -> GP1   VCC -> 3V3   GND -> GND
 TMP117_ADDR = 0x48           # standaard adres (ADD0 aan GND)
+
+# WS2812 RGB-LEDs (CJMCU-2812B-1, 12 stuks): kleur = kantoortemperatuur.
+#   LED DIN -> GP2   VCC -> 3V3   GND -> GND
+LED_PIN = 2
+LED_COUNT = 12               # aantal LEDs in de keten
+LED_BRIGHTNESS = 25          # 0-255; iets gedimd (en zuiniger bij 10 LEDs)
+TEMP_GOOD_LOW = 20.0         # onder deze temp -> richting blauw (te koud)
+TEMP_GOOD_HIGH = 23.0        # boven deze temp -> richting rood (te warm)
+TEMP_LED_SPAN = 1.0          # graden buiten de band voor vol blauw/rood
 # ============================================================
 
 TMP117_TEMP_REG = 0x00       # temperatuur-resultaatregister
@@ -27,6 +37,7 @@ SPARK_Y0 = 128 - SPARK_H     # bovenrand van de band (y)
 
 i2c = I2C(0, sda=Pin(0), scl=Pin(1), freq=100000)
 oled = SH1107G(i2c)          # Grove OLED 1.12" v2 (SH1107G) op adres 0x3C
+led = neopixel.NeoPixel(Pin(LED_PIN), LED_COUNT)    # keten van WS2812B's
 rtc = RTC()
 
 
@@ -65,6 +76,71 @@ def draw_sparkline(samples, y0, h):
             ya = prev_y if prev_y < yy else yy
             oled.vline(x, ya, abs(yy - prev_y) + 1, 1)
         prev_y = yy
+
+
+# ---------- WS2812 RGB-LED ----------
+def led_set(r, g, b):
+    for i in range(LED_COUNT):                   # alle LEDs dezelfde kleur
+        led[i] = (r, g, b)
+    led.write()
+
+
+def led_temp(t):
+    # Kantoorcomfort: groen in de goede band, vervagend naar blauw (te koud)
+    # of rood (te warm) naarmate de temperatuur verder buiten de band ligt.
+    L = LED_BRIGHTNESS
+    if t < TEMP_GOOD_LOW:
+        f = (TEMP_GOOD_LOW - t) / TEMP_LED_SPAN
+        if f > 1.0:
+            f = 1.0
+        led_set(0, int(L * (1 - f)), int(L * f))    # groen -> blauw
+    elif t > TEMP_GOOD_HIGH:
+        f = (t - TEMP_GOOD_HIGH) / TEMP_LED_SPAN
+        if f > 1.0:
+            f = 1.0
+        led_set(int(L * f), int(L * (1 - f)), 0)    # groen -> rood
+    else:
+        led_set(0, L, 0)                            # groen: prima
+
+
+def temp_status(t):
+    # Zelfde grenzen als led_temp: tekstlabel dat de LED-kleur weerspiegelt.
+    if t < TEMP_GOOD_LOW:
+        return "TOO COLD"
+    if t > TEMP_GOOD_HIGH:
+        return "TOO WARM"
+    return "OK"
+
+
+def led_error_blink():
+    for _ in range(3):
+        led_set(LED_BRIGHTNESS, 0, 0)
+        time.sleep_ms(150)
+        led_set(0, 0, 0)
+        time.sleep_ms(150)
+
+
+def _wheel(pos):
+    # 0-255 -> regenboogkleur (volle 8-bit waarden)
+    if pos < 85:
+        return (255 - pos * 3, pos * 3, 0)
+    if pos < 170:
+        pos -= 85
+        return (0, 255 - pos * 3, pos * 3)
+    pos -= 170
+    return (pos * 3, 0, 255 - pos * 3)
+
+
+def led_startup():
+    # Bewegende regenboog over de hele keten als opstart-effect (~1 s).
+    L = LED_BRIGHTNESS
+    for j in range(0, 256, 4):
+        for i in range(LED_COUNT):
+            r, g, b = _wheel((i * 256 // LED_COUNT + j) & 255)
+            led[i] = (r * L // 255, g * L // 255, b * L // 255)
+        led.write()
+        time.sleep_ms(12)
+    led_set(0, 0, 0)
 
 
 # ---------- TMP117 ----------
@@ -138,6 +214,7 @@ def log_row(ts, t):
 
 
 # ---------- start ----------
+led_startup()                                   # regenboog-sweep bij het opstarten
 ensure_header()
 
 # Tijdlijn bepalen.
@@ -192,6 +269,7 @@ while True:
         t = tmp117_read()
     except Exception as e:
         oled_lines("Sensor error", str(e))
+        led_error_blink()                      # rood knipperen bij fout
         print("Sensor error:", e)
         time.sleep(SAMPLE_INTERVAL_S)
         continue
@@ -222,10 +300,13 @@ while True:
     oled.fill(0)
     oled.text("{:02d}:{:02d}:{:02d} #{:d}".format(shh, smm, sss, count), 0, 0, 1)
     oled.text("{:.2f} C".format(t), 0, 16, 1)
-    oled.text("L {:6.2f} {:02d}:{:02d}".format(t_min, lmin[3], lmin[4]), 0, 36, 1)
-    oled.text("H {:6.2f} {:02d}:{:02d}".format(t_max, lmax[3], lmax[4]), 0, 48, 1)
+    oled.text(temp_status(t), 0, 32, 1)         # zelfde info als de LED-kleur
+    oled.text("L {:6.2f} {:02d}:{:02d}".format(t_min, lmin[3], lmin[4]), 0, 48, 1)
+    oled.text("H {:6.2f} {:02d}:{:02d}".format(t_max, lmax[3], lmax[4]), 0, 60, 1)
     draw_sparkline(samples, SPARK_Y0, SPARK_H)
     oled.update()
+
+    led_temp(t)                                # LED-kleur volgt de temperatuur
 
     if log_now or time.ticks_diff(time.ticks_ms(), last_log) >= LOG_INTERVAL_S * 1000:
         ts = format_ts(next_epoch)
