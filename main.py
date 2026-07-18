@@ -11,13 +11,12 @@ DISPLAY_INTERVAL_S = 2       # hoe vaak het scherm verversen (seconden)
 LOG_FILE = "log.csv"         # bestandsnaam op de Pico-flash
 RTC_MIN_VALID_YEAR = 2024    # RTC-jaar >= dit -> klok is gezet (laptop/Thonny)
 
-# TMP117 (hoofd-temperatuursensor). Hangt op dezelfde I2C0-bus als LCD+DHT20
-# (GP0/GP1). Geen adresconflict: LCD 0x27, DHT20 0x38, TMP117 0x48.
+# TMP117 temperatuursensor. Deelt de I2C0-bus (GP0/GP1) met de OLED.
+# Geen adresconflict: OLED 0x3C, TMP117 0x48.
 #   sensor SDA -> GP0   SCL -> GP1   VCC -> 3V3   GND -> GND
 TMP117_ADDR = 0x48           # standaard adres (ADD0 aan GND)
 # ============================================================
 
-DHT20 = 0x38
 TMP117_TEMP_REG = 0x00       # temperatuur-resultaatregister
 TMP117_LSB = 0.0078125       # °C per LSB (7.8125 m°C)
 OLED_LINE_H = 12             # px per tekstregel (8px glyph + 4px ruimte)
@@ -38,26 +37,6 @@ def oled_lines(*lines):
         oled.text(ln, 0, y, 1)
         y += OLED_LINE_H
     oled.update()
-
-
-# ---------- DHT20 / AHT20 ----------
-def dht20_init():
-    time.sleep_ms(100)
-    i2c.writeto(DHT20, bytes([0xBE, 0x08, 0x00]))
-    time.sleep_ms(10)
-
-
-def dht20_read():
-    i2c.writeto(DHT20, bytes([0xAC, 0x33, 0x00]))
-    time.sleep_ms(80)
-    while i2c.readfrom(DHT20, 1)[0] & 0x80:
-        time.sleep_ms(5)
-    d = i2c.readfrom(DHT20, 7)
-    hum_raw = (d[1] << 12) | (d[2] << 4) | (d[3] >> 4)
-    tmp_raw = ((d[3] & 0x0F) << 16) | (d[4] << 8) | d[5]
-    rh = hum_raw / 1048576 * 100
-    t = tmp_raw / 1048576 * 200 - 50
-    return t, rh
 
 
 # ---------- TMP117 ----------
@@ -122,17 +101,15 @@ def ensure_header():
         os.stat(LOG_FILE)                      # bestaat al -> niets doen
     except OSError:
         with open(LOG_FILE, "w") as f:         # nieuw -> header schrijven
-            # temp_C = TMP117 (hoofdsensor). dht20_temp_C erbij ter vergelijking.
-            f.write("datetime,temp_C,humidity_pct,dht20_temp_C\n")
+            f.write("datetime,temp_C\n")
 
 
-def log_row(ts, t, rh, t_dht):
+def log_row(ts, t):
     with open(LOG_FILE, "a") as f:             # append + close = veilig bij stroomverlies
-        f.write("{},{:.4f},{:.2f},{:.4f}\n".format(ts, t, rh, t_dht))
+        f.write("{},{:.4f}\n".format(ts, t))
 
 
 # ---------- start ----------
-dht20_init()
 ensure_header()
 
 # Tijdlijn bepalen.
@@ -180,8 +157,7 @@ print("Logging naar /{}  (interval {}s). Ctrl+C om te stoppen.".format(LOG_FILE,
 
 while True:
     try:
-        t = tmp117_read()                      # hoofd-temperatuur
-        t_dht, rh = dht20_read()               # vergelijking + luchtvochtigheid
+        t = tmp117_read()
     except Exception as e:
         oled_lines("Sensor error", str(e))
         print("Sensor error:", e)
@@ -194,29 +170,22 @@ while True:
         _, _, _, shh, smm, sss, _, _ = time.localtime()
     else:
         _, _, _, shh, smm, sss, _, _ = time.localtime(shown_epoch)
-    # 128x128 geeft ruimte voor de volledige vergelijking i.p.v. het oude 16x2:
-    # tijd + teller, TMP117 als hoofdwaarde, DHT20 + delta, en luchtvochtigheid.
     oled_lines(
         "{:02d}:{:02d}:{:02d}  #{:d}".format(shh, smm, sss, count),
         "",
-        "TMP {:6.2f} C".format(t),
-        "DHT {:6.2f} C".format(t_dht),
-        "d   {:+6.2f} C".format(t - t_dht),
-        "RH  {:6.1f} %".format(rh),
+        "{:.2f} C".format(t),
     )
 
     if log_now or time.ticks_diff(time.ticks_ms(), last_log) >= LOG_INTERVAL_S * 1000:
         ts = format_ts(next_epoch)
         try:
-            log_row(ts, t, rh, t_dht)
+            log_row(ts, t)
             count += 1
             last_log = time.ticks_ms()
             shown_epoch = next_epoch           # scherm toont de zojuist gelogde tijd
             next_epoch += LOG_INTERVAL_S       # tijdlijn een interval vooruit
             log_now = False
-            # TMP117 als hoofdwaarde, DHT20 erbij ter vergelijking (delta).
-            print("{}  TMP {:.3f}C  DHT {:.2f}C  d{:+.2f}  {:.1f}%".format(
-                ts, t, t_dht, t - t_dht, rh))
+            print("{}  {:.3f}C".format(ts, t))
         except Exception as e:
             print("Write error:", e)
 
