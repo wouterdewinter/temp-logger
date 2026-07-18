@@ -12,8 +12,8 @@ SAMPLE_INTERVAL_S = 1        # meet-/refresh-tik: 1 monster per seconde = 1 px
 LOG_FILE = "log.csv"         # bestandsnaam op de Pico-flash
 RTC_MIN_VALID_YEAR = 2024    # RTC-jaar >= dit -> klok is gezet (laptop/Thonny)
 
-# TMP117 temperatuursensor. Deelt de I2C0-bus (GP0/GP1) met de OLED.
-# Geen adresconflict: OLED 0x3C, TMP117 0x48.
+# TMP117 (temp) + DHT20 (vocht) delen de I2C0-bus (GP0/GP1) met de OLED.
+# Geen adresconflict: OLED 0x3C, DHT20 0x38, TMP117 0x48.
 #   sensor SDA -> GP0   SCL -> GP1   VCC -> 3V3   GND -> GND
 TMP117_ADDR = 0x48           # standaard adres (ADD0 aan GND)
 
@@ -27,6 +27,7 @@ TEMP_GOOD_HIGH = 23.0        # boven deze temp -> richting rood (te warm)
 TEMP_LED_SPAN = 1.0          # graden buiten de band voor vol blauw/rood
 # ============================================================
 
+DHT20 = 0x38                 # DHT20/AHT20: vocht (+ temp als CSV-backup)
 TMP117_TEMP_REG = 0x00       # temperatuur-resultaatregister
 TMP117_LSB = 0.0078125       # °C per LSB (7.8125 m°C)
 OLED_LINE_H = 12             # px per tekstregel (8px glyph + 4px ruimte)
@@ -53,26 +54,34 @@ def oled_lines(*lines):
     oled.update()
 
 
-def draw_sparkline(samples, y0, h):
-    # Tekent de reeks (oudste links, nieuwste rechts) in de band [y0, y0+h).
-    # Auto-schaal tussen min en max van het venster, zodat kleine verschillen
-    # toch zichtbaar zijn. Tekent alleen in de framebuf; caller doet update().
-    n = len(samples)
-    if n == 0:
+def draw_sparkline(vals, y0, h, dotted=False):
+    # Tekent de reeks (oudste links, nieuwste rechts) in de band [y0, y0+h),
+    # auto-geschaald tussen min en max van het venster. dotted=True geeft een
+    # gestippelde lijn (humidity, bovenop de doorgetrokken temperatuur). None
+    # in de reeks breekt de lijn (bv. een gemiste DHT20-meting).
+    pts = [v for v in vals if v is not None]
+    if not pts:
         return
-    lo = min(samples)
-    span = max(samples) - lo
-    x_off = SPARK_W - n                         # rechts uitlijnen
+    lo = min(pts)
+    span = max(pts) - lo
+    x_off = SPARK_W - len(vals)                  # rechts uitlijnen
     prev_y = None
-    for i in range(n):
-        if span > 0:
-            yy = y0 + (h - 1) - int((samples[i] - lo) / span * (h - 1))
-        else:
-            yy = y0 + (h - 1) // 2              # vlakke lijn -> midden
+    for i in range(len(vals)):
+        v = vals[i]
         x = x_off + i
-        if prev_y is None:
+        if v is None:
+            prev_y = None                        # onderbreek de lijn
+            continue
+        if span > 0:
+            yy = y0 + (h - 1) - int((v - lo) / span * (h - 1))
+        else:
+            yy = y0 + (h - 1) // 2               # vlakke lijn -> midden
+        if dotted:
+            if (x & 1) == 0:                     # om de pixel -> stippellijn
+                oled.pixel(x, yy, 1)
+        elif prev_y is None:
             oled.pixel(x, yy, 1)
-        else:                                   # verbind met vorige punt
+        else:                                    # verbind met vorige punt
             ya = prev_y if prev_y < yy else yy
             oled.vline(x, ya, abs(yy - prev_y) + 1, 1)
         prev_y = yy
@@ -155,6 +164,26 @@ def tmp117_read():
     return raw * TMP117_LSB
 
 
+# ---------- DHT20 / AHT20 ----------
+def dht20_init():
+    time.sleep_ms(100)
+    i2c.writeto(DHT20, bytes([0xBE, 0x08, 0x00]))
+    time.sleep_ms(10)
+
+
+def dht20_read():
+    i2c.writeto(DHT20, bytes([0xAC, 0x33, 0x00]))
+    time.sleep_ms(80)
+    while i2c.readfrom(DHT20, 1)[0] & 0x80:
+        time.sleep_ms(5)
+    d = i2c.readfrom(DHT20, 7)
+    hum_raw = (d[1] << 12) | (d[2] << 4) | (d[3] >> 4)
+    tmp_raw = ((d[3] & 0x0F) << 16) | (d[4] << 8) | d[5]
+    rh = hum_raw / 1048576 * 100
+    t = tmp_raw / 1048576 * 200 - 50
+    return t, rh
+
+
 # ---------- helpers ----------
 def format_ts(epoch):
     # epoch (seconden) -> "YYYY-MM-DD HH:MM:SS"
@@ -205,16 +234,19 @@ def ensure_header():
         os.stat(LOG_FILE)                      # bestaat al -> niets doen
     except OSError:
         with open(LOG_FILE, "w") as f:         # nieuw -> header schrijven
-            f.write("datetime,temp_C\n")
+            # temp_C = TMP117 (hoofd); dht20_temp_C = DHT20 als backup.
+            f.write("datetime,temp_C,dht20_temp_C\n")
 
 
-def log_row(ts, t):
+def log_row(ts, t, t_dht):
     with open(LOG_FILE, "a") as f:             # append + close = veilig bij stroomverlies
-        f.write("{},{:.4f}\n".format(ts, t))
+        dht = "" if t_dht is None else "{:.4f}".format(t_dht)
+        f.write("{},{:.4f},{}\n".format(ts, t, dht))
 
 
 # ---------- start ----------
 led_startup()                                   # regenboog-sweep bij het opstarten
+dht20_init()
 ensure_header()
 
 # Tijdlijn bepalen.
@@ -258,7 +290,8 @@ oled.fill(0); oled.update()
 count = 0
 last_log = time.ticks_ms()
 shown_epoch = next_epoch                        # tijd om op het scherm te tonen
-samples = []                                    # laatste SPARK_W metingen (1/s)
+samples = []                                    # laatste SPARK_W temp-metingen (1/s)
+hum_samples = []                                # laatste SPARK_W vocht-metingen (1/s)
 day_key = None                                  # (jaar, maand, dag) van huidige dag
 t_min = t_max = 0.0                             # dag-min/max (°C), gezet bij 1e meting
 t_min_epoch = t_max_epoch = 0                   # tijdstip van dag-min/max
@@ -274,9 +307,18 @@ while True:
         time.sleep(SAMPLE_INTERVAL_S)
         continue
 
+    try:
+        t_dht, rh = dht20_read()               # DHT20: vocht (+ temp als backup)
+    except Exception as e:
+        t_dht, rh = None, None                 # DHT-hik mag de temp niet blokkeren
+        print("DHT20 error:", e)
+
     samples.append(t)                          # 1 monster per seconde
     if len(samples) > SPARK_W:                  # ringbuffer: oudste eruit
         samples.pop(0)
+    hum_samples.append(rh)                      # None = gemiste meting -> gat in lijn
+    if len(hum_samples) > SPARK_W:
+        hum_samples.pop(0)
 
     # Tijdstip van deze meting: live klok (RTC) of de synthetische CSV-tijdlijn
     # (die alleen bij een log-write verspringt, dus minuut-resolutie standalone).
@@ -298,12 +340,14 @@ while True:
     lmin = time.localtime(t_min_epoch)
     lmax = time.localtime(t_max_epoch)
     oled.fill(0)
+    hum_txt = "--" if rh is None else "{:.0f}".format(rh)
     oled.text("{:02d}:{:02d}:{:02d} #{:d}".format(shh, smm, sss, count), 0, 0, 1)
-    oled.text("{:.2f} C".format(t), 0, 16, 1)
+    oled.text("{:.2f}C {}%".format(t, hum_txt), 0, 16, 1)    # TMP117 + DHT20-vocht
     oled.text(temp_status(t), 0, 32, 1)         # zelfde info als de LED-kleur
     oled.text("L {:6.2f} {:02d}:{:02d}".format(t_min, lmin[3], lmin[4]), 0, 48, 1)
     oled.text("H {:6.2f} {:02d}:{:02d}".format(t_max, lmax[3], lmax[4]), 0, 60, 1)
-    draw_sparkline(samples, SPARK_Y0, SPARK_H)
+    draw_sparkline(samples, SPARK_Y0, SPARK_H)               # temp: doorgetrokken
+    draw_sparkline(hum_samples, SPARK_Y0, SPARK_H, dotted=True)  # vocht: gestippeld
     oled.update()
 
     led_temp(t)                                # LED-kleur volgt de temperatuur
@@ -311,13 +355,15 @@ while True:
     if log_now or time.ticks_diff(time.ticks_ms(), last_log) >= LOG_INTERVAL_S * 1000:
         ts = format_ts(next_epoch)
         try:
-            log_row(ts, t)
+            log_row(ts, t, t_dht)
             count += 1
             last_log = time.ticks_ms()
             shown_epoch = next_epoch           # scherm toont de zojuist gelogde tijd
             next_epoch += LOG_INTERVAL_S       # tijdlijn een interval vooruit
             log_now = False
-            print("{}  {:.3f}C".format(ts, t))
+            dht_s = "--" if t_dht is None else "{:.2f}".format(t_dht)
+            rh_s = "--" if rh is None else "{:.1f}".format(rh)
+            print("{}  {:.3f}C  dht {}C  rh {}%".format(ts, t, dht_s, rh_s))
         except Exception as e:
             print("Write error:", e)
 
