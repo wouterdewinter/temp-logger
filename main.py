@@ -1,5 +1,5 @@
 from machine import I2C, Pin, RTC
-from pico_i2c_lcd import I2cLcd
+from sh1107g import SH1107G
 import time
 import os
 
@@ -9,7 +9,6 @@ import os
 LOG_INTERVAL_S = 60          # hoe vaak wegschrijven naar flash (seconden)
 DISPLAY_INTERVAL_S = 2       # hoe vaak het scherm verversen (seconden)
 LOG_FILE = "log.csv"         # bestandsnaam op de Pico-flash
-LCD_ADDR = 0x27              # 0x3f als jouw scan dat gaf
 RTC_MIN_VALID_YEAR = 2024    # RTC-jaar >= dit -> klok is gezet (laptop/Thonny)
 
 # TMP117 (hoofd-temperatuursensor). Hangt op dezelfde I2C0-bus als LCD+DHT20
@@ -21,16 +20,24 @@ TMP117_ADDR = 0x48           # standaard adres (ADD0 aan GND)
 DHT20 = 0x38
 TMP117_TEMP_REG = 0x00       # temperatuur-resultaatregister
 TMP117_LSB = 0.0078125       # °C per LSB (7.8125 m°C)
-DEGREE = chr(223)            # ° op HD44780; toont-ie een raar teken, zet op ""
+OLED_LINE_H = 12             # px per tekstregel (8px glyph + 4px ruimte)
 
-
-def pad16(s):
-    # MicroPython-str heeft geen .ljust(); zo vullen/knippen we netjes tot 16 tekens
-    return (s + "                ")[:16]
 
 i2c = I2C(0, sda=Pin(0), scl=Pin(1), freq=100000)
-lcd = I2cLcd(i2c, LCD_ADDR, 2, 16)
+oled = SH1107G(i2c)          # Grove OLED 1.12" v2 (SH1107G) op adres 0x3C
 rtc = RTC()
+
+
+def oled_lines(*lines):
+    # Simpele tekstweergave: scherm wissen, regels onder elkaar, dan pushen.
+    # Het ingebouwde framebuf-font is 8x8 ASCII (geen °-teken), dus temperatuur
+    # tonen we als "23.45 C". update() stuurt alleen de gewijzigde bytes.
+    oled.fill(0)
+    y = 0
+    for ln in lines:
+        oled.text(ln, 0, y, 1)
+        y += OLED_LINE_H
+    oled.update()
 
 
 # ---------- DHT20 / AHT20 ----------
@@ -157,12 +164,14 @@ else:
 
 # Bootstatus tonen: op USB-voeding is er geen shell, dus dit is de enige
 # manier om te zien of hij de CSV oppakte of op epoch startte.
-lcd.clear()
-lcd.putstr(pad16(boot_mode))
-lcd.move_to(0, 1)
-lcd.putstr(pad16(format_ts(next_epoch)[5:]))   # MM-DD HH:MM:SS (past op 16)
+oled_lines(
+    "TEMP LOGGER",
+    "",
+    boot_mode,
+    format_ts(next_epoch)[5:],                  # MM-DD HH:MM:SS
+)
 time.sleep(3)
-lcd.clear()
+oled.fill(0); oled.update()
 
 count = 0
 last_log = time.ticks_ms()
@@ -174,8 +183,7 @@ while True:
         t = tmp117_read()                      # hoofd-temperatuur
         t_dht, rh = dht20_read()               # vergelijking + luchtvochtigheid
     except Exception as e:
-        lcd.move_to(0, 0); lcd.putstr("Sensor error    ")
-        lcd.move_to(0, 1); lcd.putstr(pad16(str(e)))
+        oled_lines("Sensor error", str(e))
         print("Sensor error:", e)
         time.sleep(DISPLAY_INTERVAL_S)
         continue
@@ -186,11 +194,16 @@ while True:
         _, _, _, shh, smm, sss, _, _ = time.localtime()
     else:
         _, _, _, shh, smm, sss, _, _ = time.localtime(shown_epoch)
-    line1 = "{:02d}:{:02d}:{:02d}  #{:>4d}".format(shh, smm, sss, count)
-    line2 = "{:.1f}{}C {:.1f}%RH".format(t, DEGREE, rh)
-
-    lcd.move_to(0, 0); lcd.putstr(pad16(line1))
-    lcd.move_to(0, 1); lcd.putstr(pad16(line2))
+    # 128x128 geeft ruimte voor de volledige vergelijking i.p.v. het oude 16x2:
+    # tijd + teller, TMP117 als hoofdwaarde, DHT20 + delta, en luchtvochtigheid.
+    oled_lines(
+        "{:02d}:{:02d}:{:02d}  #{:d}".format(shh, smm, sss, count),
+        "",
+        "TMP {:6.2f} C".format(t),
+        "DHT {:6.2f} C".format(t_dht),
+        "d   {:+6.2f} C".format(t - t_dht),
+        "RH  {:6.1f} %".format(rh),
+    )
 
     if log_now or time.ticks_diff(time.ticks_ms(), last_log) >= LOG_INTERVAL_S * 1000:
         ts = format_ts(next_epoch)
