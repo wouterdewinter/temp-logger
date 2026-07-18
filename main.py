@@ -94,7 +94,7 @@ def led_set(r, g, b):
     led.write()
 
 
-def led_temp(t):
+def temp_color(t):
     # Kantoorcomfort: groen in de goede band, vervagend naar blauw (te koud)
     # of rood (te warm) naarmate de temperatuur verder buiten de band ligt.
     L = LED_BRIGHTNESS
@@ -102,14 +102,32 @@ def led_temp(t):
         f = (TEMP_GOOD_LOW - t) / TEMP_LED_SPAN
         if f > 1.0:
             f = 1.0
-        led_set(0, int(L * (1 - f)), int(L * f))    # groen -> blauw
-    elif t > TEMP_GOOD_HIGH:
+        return (0, int(L * (1 - f)), int(L * f))    # groen -> blauw
+    if t > TEMP_GOOD_HIGH:
         f = (t - TEMP_GOOD_HIGH) / TEMP_LED_SPAN
         if f > 1.0:
             f = 1.0
-        led_set(int(L * f), int(L * (1 - f)), 0)    # groen -> rood
-    else:
-        led_set(0, L, 0)                            # groen: prima
+        return (int(L * f), int(L * (1 - f)), 0)    # groen -> rood
+    return (0, L, 0)                                # groen: prima
+
+
+def led_temp(t):
+    led_set(*temp_color(t))
+
+
+def led_spin(color, secs=1.0):
+    # Comeet (kop + vervagende staart) die ~1 s over de keten draait; wordt bij
+    # elke datalog aangeroepen. Caller herstelt daarna de vaste comfortkleur.
+    r, g, b = color
+    step_ms = 40
+    for s in range(int(secs * 1000 / step_ms)):
+        head = s % LED_COUNT
+        for i in range(LED_COUNT):
+            d = (head - i) % LED_COUNT              # afstand achter de kop
+            f = (1.0, 0.35, 0.12)[d] if d < 3 else 0.0
+            led[i] = (int(r * f), int(g * f), int(b * f))
+        led.write()
+        time.sleep_ms(step_ms)
 
 
 def temp_status(t):
@@ -364,6 +382,8 @@ while True:
             dht_s = "--" if t_dht is None else "{:.2f}".format(t_dht)
             rh_s = "--" if rh is None else "{:.1f}".format(rh)
             print("{}  {:.3f}C  dht {}C  rh {}%".format(ts, t, dht_s, rh_s))
+            led_spin(temp_color(t))            # korte 'spin' bij elke datalog
+            led_temp(t)                        # daarna terug naar comfortkleur
         except Exception as e:
             print("Write error:", e)
 
