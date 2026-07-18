@@ -11,9 +11,16 @@ DISPLAY_INTERVAL_S = 2       # hoe vaak het scherm verversen (seconden)
 LOG_FILE = "log.csv"         # bestandsnaam op de Pico-flash
 LCD_ADDR = 0x27              # 0x3f als jouw scan dat gaf
 RTC_MIN_VALID_YEAR = 2024    # RTC-jaar >= dit -> klok is gezet (laptop/Thonny)
+
+# TMP117 (hoofd-temperatuursensor). Hangt op dezelfde I2C0-bus als LCD+DHT20
+# (GP0/GP1). Geen adresconflict: LCD 0x27, DHT20 0x38, TMP117 0x48.
+#   sensor SDA -> GP0   SCL -> GP1   VCC -> 3V3   GND -> GND
+TMP117_ADDR = 0x48           # standaard adres (ADD0 aan GND)
 # ============================================================
 
 DHT20 = 0x38
+TMP117_TEMP_REG = 0x00       # temperatuur-resultaatregister
+TMP117_LSB = 0.0078125       # °C per LSB (7.8125 m°C)
 DEGREE = chr(223)            # ° op HD44780; toont-ie een raar teken, zet op ""
 
 
@@ -44,6 +51,18 @@ def dht20_read():
     rh = hum_raw / 1048576 * 100
     t = tmp_raw / 1048576 * 200 - 50
     return t, rh
+
+
+# ---------- TMP117 ----------
+def tmp117_read():
+    # TMP117 staat na power-up standaard in continue-conversie, dus we hoeven
+    # alleen het resultaatregister uit te lezen. 16-bit signed, LSB = 7.8125 m°C.
+    i2c.writeto(TMP117_ADDR, bytes([TMP117_TEMP_REG]))
+    d = i2c.readfrom(TMP117_ADDR, 2)
+    raw = (d[0] << 8) | d[1]
+    if raw & 0x8000:                            # negatief -> two's complement
+        raw -= 0x10000
+    return raw * TMP117_LSB
 
 
 # ---------- helpers ----------
@@ -96,12 +115,13 @@ def ensure_header():
         os.stat(LOG_FILE)                      # bestaat al -> niets doen
     except OSError:
         with open(LOG_FILE, "w") as f:         # nieuw -> header schrijven
-            f.write("datetime,temp_C,humidity_pct\n")
+            # temp_C = TMP117 (hoofdsensor). dht20_temp_C erbij ter vergelijking.
+            f.write("datetime,temp_C,humidity_pct,dht20_temp_C\n")
 
 
-def log_row(ts, t, rh):
+def log_row(ts, t, rh, t_dht):
     with open(LOG_FILE, "a") as f:             # append + close = veilig bij stroomverlies
-        f.write("{},{:.2f},{:.2f}\n".format(ts, t, rh))
+        f.write("{},{:.4f},{:.2f},{:.4f}\n".format(ts, t, rh, t_dht))
 
 
 # ---------- start ----------
@@ -151,7 +171,8 @@ print("Logging naar /{}  (interval {}s). Ctrl+C om te stoppen.".format(LOG_FILE,
 
 while True:
     try:
-        t, rh = dht20_read()
+        t = tmp117_read()                      # hoofd-temperatuur
+        t_dht, rh = dht20_read()               # vergelijking + luchtvochtigheid
     except Exception as e:
         lcd.move_to(0, 0); lcd.putstr("Sensor error    ")
         lcd.move_to(0, 1); lcd.putstr(pad16(str(e)))
@@ -174,13 +195,15 @@ while True:
     if log_now or time.ticks_diff(time.ticks_ms(), last_log) >= LOG_INTERVAL_S * 1000:
         ts = format_ts(next_epoch)
         try:
-            log_row(ts, t, rh)
+            log_row(ts, t, rh, t_dht)
             count += 1
             last_log = time.ticks_ms()
             shown_epoch = next_epoch           # scherm toont de zojuist gelogde tijd
             next_epoch += LOG_INTERVAL_S       # tijdlijn een interval vooruit
             log_now = False
-            print("{}  {:.2f}C  {:.2f}%".format(ts, t, rh))
+            # TMP117 als hoofdwaarde, DHT20 erbij ter vergelijking (delta).
+            print("{}  TMP {:.3f}C  DHT {:.2f}C  d{:+.2f}  {:.1f}%".format(
+                ts, t, t_dht, t - t_dht, rh))
         except Exception as e:
             print("Write error:", e)
 
