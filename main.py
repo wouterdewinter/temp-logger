@@ -3,6 +3,7 @@ from sh1107g import SH1107G
 import neopixel
 import time
 import os
+import random
 
 # ============================================================
 #  CONFIG  -- verander alleen deze regels
@@ -22,9 +23,16 @@ TMP117_ADDR = 0x48           # standaard adres (ADD0 aan GND)
 LED_PIN = 2
 LED_COUNT = 12               # aantal LEDs in de keten
 LED_BRIGHTNESS = 25          # 0-255; iets gedimd (en zuiniger bij 10 LEDs)
-TEMP_GOOD_LOW = 20.0         # onder deze temp -> richting blauw (te koud)
+TEMP_GOOD_LOW = 21.0         # onder deze temp -> richting blauw (te koud)
 TEMP_GOOD_HIGH = 23.0        # boven deze temp -> richting rood (te warm)
 TEMP_LED_SPAN = 1.0          # graden buiten de band voor vol blauw/rood
+
+# Kerst-modus: vallende sterren op de OLED + subtiele witte twinkel op de LEDs.
+XMAS = True                  # False -> oude statische weergave (1 refresh/s)
+STAR_COUNT = 10              # aantal sterren tegelijk op het scherm
+FRAME_MS = 80                # animatie-frametijd (~12 fps)
+SPARKLE_CHANCE = 35          # % kans per frame op een nieuwe witte twinkel
+SPARKLE_WHITE = 18           # max extra wit per kanaal (0-255); subtiel houden
 # ============================================================
 
 DHT20 = 0x38                 # DHT20/AHT20: vocht (+ temp als CSV-backup)
@@ -168,6 +176,99 @@ def led_startup():
         led.write()
         time.sleep_ms(12)
     led_set(0, 0, 0)
+
+
+# ---------- Kerst: vallende sterren + LED-twinkel ----------
+def rnd(n):
+    # 0..n-1; alleen getrandbits gebruiken (zit in elke MicroPython-build)
+    return random.getrandbits(16) % n
+
+
+def star_new(anywhere=False):
+    # Ster = [x, y, snelheid, soort, fase]. Soort 0 = stip, 1 = plusje,
+    # 2 = grote twinkelster. Kleine sterren vallen langzamer (diepte-effect).
+    r = rnd(10)
+    kind = 0 if r < 5 else (1 if r < 8 else 2)
+    y = rnd(128) if anywhere else -3 - rnd(20)  # bij start verspreid, later van boven
+    return [rnd(128), y, kind + 1, kind, rnd(8)]
+
+
+stars = [star_new(anywhere=True) for _ in range(STAR_COUNT)]
+sparkle = [0] * LED_COUNT                       # witte twinkel per LED (0-255)
+
+
+def stars_step():
+    for s in stars:
+        s[1] += s[2]                            # vallen
+        s[4] += 1
+        if s[4] % 6 == 0:                       # licht heen-en-weer dwarrelen
+            s[0] += rnd(3) - 1
+        if s[1] > 130:                          # onderaan eruit -> nieuwe bovenaan
+            s[:] = star_new()
+
+
+def draw_star(x, y, kind, phase):
+    p = oled.pixel                              # pixel() buiten beeld wordt genegeerd
+    p(x, y, 1)
+    if kind == 0:
+        return
+    p(x - 1, y, 1); p(x + 1, y, 1); p(x, y - 1, 1); p(x, y + 1, 1)
+    if kind == 2 and (phase & 4) == 0:          # grote ster twinkelt: lange armen aan/uit
+        p(x - 2, y, 1); p(x + 2, y, 1); p(x, y - 2, 1); p(x, y + 2, 1)
+        p(x - 1, y - 1, 1); p(x + 1, y - 1, 1); p(x - 1, y + 1, 1); p(x + 1, y + 1, 1)
+
+
+def led_frame(base):
+    # Comfortkleur als basis met af en toe een zachte witte twinkel op een
+    # willekeurige LED, die in ~0.4 s weer uitdooft.
+    if rnd(100) < SPARKLE_CHANCE:
+        sparkle[rnd(LED_COUNT)] = 128 + rnd(128)
+    r, g, b = base
+    for i in range(LED_COUNT):
+        w = sparkle[i] * SPARKLE_WHITE // 255
+        led[i] = (min(r + w, 255), min(g + w, 255), min(b + w, 255))
+        sparkle[i] = sparkle[i] * 3 // 5
+    led.write()
+
+
+def draw_frame(lines):
+    # lines = [(tekst, y), ...]. Sterren eerst, dan een zwart vlak achter elke
+    # tekstregel zodat de tekst leesbaar blijft, sparklines er bovenop.
+    oled.fill(0)
+    if XMAS:
+        for s in stars:
+            draw_star(s[0], s[1], s[3], s[4])
+    for txt, y in lines:
+        oled.fill_rect(0, y - 1, len(txt) * 8 + 1, 10, 0)
+        oled.text(txt, 0, y, 1)
+    draw_sparkline(samples, SPARK_Y0, SPARK_H)               # temp: doorgetrokken
+    draw_sparkline(hum_samples, SPARK_Y0, SPARK_H, dotted=True)  # vocht: gestippeld
+    oled.update()
+
+
+def animate(lines, base, start_ms):
+    # Vult de rest van de meet-tik (SAMPLE_INTERVAL_S sinds start_ms) met
+    # animatieframes. Minstens 1 frame, zodat het scherm altijd ververst.
+    budget = SAMPLE_INTERVAL_S * 1000
+    while True:
+        f0 = time.ticks_ms()
+        if XMAS:
+            stars_step()
+        draw_frame(lines)
+        if XMAS:
+            led_frame(base)
+        else:
+            led_set(*base)
+        left = budget - time.ticks_diff(time.ticks_ms(), start_ms)
+        if not XMAS:                            # statisch: gewoon de tik uitslapen
+            if left > 0:
+                time.sleep_ms(left)
+            return
+        if left <= 0:
+            return
+        rest = FRAME_MS - time.ticks_diff(time.ticks_ms(), f0)
+        if rest > 0:
+            time.sleep_ms(min(rest, left))
 
 
 # ---------- TMP117 ----------
@@ -316,6 +417,7 @@ t_min_epoch = t_max_epoch = 0                   # tijdstip van dag-min/max
 print("Logging naar /{}  (interval {}s). Ctrl+C om te stoppen.".format(LOG_FILE, LOG_INTERVAL_S))
 
 while True:
+    tick_start = time.ticks_ms()               # begin van deze meet-tik
     try:
         t = tmp117_read()
     except Exception as e:
@@ -357,18 +459,17 @@ while True:
     # Tekst bovenaan, dag-min/max met tijd, sparkline (laatste 128 s) onderaan.
     lmin = time.localtime(t_min_epoch)
     lmax = time.localtime(t_max_epoch)
-    oled.fill(0)
     hum_txt = "--" if rh is None else "{:.0f}".format(rh)
-    oled.text("{:02d}:{:02d}:{:02d} #{:d}".format(shh, smm, sss, count), 0, 0, 1)
-    oled.text("{:.2f}C {}%".format(t, hum_txt), 0, 16, 1)    # TMP117 + DHT20-vocht
-    oled.text(temp_status(t), 0, 32, 1)         # zelfde info als de LED-kleur
-    oled.text("L {:6.2f} {:02d}:{:02d}".format(t_min, lmin[3], lmin[4]), 0, 48, 1)
-    oled.text("H {:6.2f} {:02d}:{:02d}".format(t_max, lmax[3], lmax[4]), 0, 60, 1)
-    draw_sparkline(samples, SPARK_Y0, SPARK_H)               # temp: doorgetrokken
-    draw_sparkline(hum_samples, SPARK_Y0, SPARK_H, dotted=True)  # vocht: gestippeld
-    oled.update()
-
-    led_temp(t)                                # LED-kleur volgt de temperatuur
+    lines = [
+        ("{:02d}:{:02d}:{:02d} #{:d}".format(shh, smm, sss, count), 0),
+        ("{:.2f}C {}%".format(t, hum_txt), 16),               # TMP117 + DHT20-vocht
+        (temp_status(t), 32),                                  # zelfde info als de LED-kleur
+        ("L {:6.2f} {:02d}:{:02d}".format(t_min, lmin[3], lmin[4]), 48),
+        ("H {:6.2f} {:02d}:{:02d}".format(t_max, lmax[3], lmax[4]), 60),
+    ]
+    base = temp_color(t)                       # LED-kleur volgt de temperatuur
+    draw_frame(lines)                          # direct verversen, ook voor een datalog
+    led_set(*base)
 
     if log_now or time.ticks_diff(time.ticks_ms(), last_log) >= LOG_INTERVAL_S * 1000:
         ts = format_ts(next_epoch)
@@ -382,9 +483,9 @@ while True:
             dht_s = "--" if t_dht is None else "{:.2f}".format(t_dht)
             rh_s = "--" if rh is None else "{:.1f}".format(rh)
             print("{}  {:.3f}C  dht {}C  rh {}%".format(ts, t, dht_s, rh_s))
-            led_spin(temp_color(t))            # korte 'spin' bij elke datalog
-            led_temp(t)                        # daarna terug naar comfortkleur
+            led_spin(base)                     # korte 'spin' bij elke datalog
+            led_set(*base)                     # daarna terug naar comfortkleur
         except Exception as e:
             print("Write error:", e)
 
-    time.sleep(SAMPLE_INTERVAL_S)
+    animate(lines, base, tick_start)           # sterren + twinkel tot de volgende tik
